@@ -1,0 +1,57 @@
+name: TARP Windows x64
+
+on:
+  push:
+    branches:
+      - tarp/windows-sdl
+      - tarp/windows-vulkan
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 / ${{ github.ref_name }}
+    if: ${{ github.repository == 'Dastirt/TES-Arena-Restoration-Project' }}
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      TARP_PROFILE: ${{ github.ref_name == 'tarp/windows-vulkan' && 'vulkan' || 'sdl' }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Получить исходники
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Подготовить MSYS2 MINGW64
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: MINGW64
+          path-type: minimal
+          update: true
+          cache: false
+          install: >-
+            git
+            curl
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-sdl2-compat
+            mingw-w64-x86_64-openal
+            ${{ github.ref_name == 'tarp/windows-vulkan' && 'mingw-w64-x86_64-vulkan-headers mingw-w64-x86_64-vulkan-loader' || '' }}
+
+      - name: Собрать ReleaseGeneric
+        shell: msys2 {0}
+        run: bash -o igncr windows/tarp/build.sh "$TARP_PROFILE"
+
+      - name: Проверить PE-импорты и ресурсы без упаковки
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python windows/tarp/package.py "$TARP_PROFILE" --inspect-only \
+            --mingw "$(cygpath -w /mingw64)" \
+            --pacman "$(cygpath -w /usr/bin/pacman.exe)"
+          cat "build-tarp-$TARP_PROFILE/evidence/pe-imports.txt"
