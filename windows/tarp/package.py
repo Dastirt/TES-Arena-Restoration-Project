@@ -3,12 +3,14 @@
 import argparse
 import hashlib
 import io
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import struct
 import subprocess
 import tarfile
+from typing import NamedTuple
 import zipfile
 
 
@@ -27,6 +29,18 @@ RESOURCE_TYPES = {
     "shaders": {".spv", ".glsl", ".vert", ".frag", ".comp"}, "ui": {".txt"},
 }
 PROFILES = {"sdl": "1", "vulkan": "0"}
+DLL_NAME = re.compile(r"[a-z0-9_.+\-]+\.(dll|drv)")
+
+
+class ImportEntry(NamedTuple):
+    name: str
+    table: str
+    rva: int
+
+
+def import_context(module, table, rva, name=None):
+    dll = "<не определена>" if name is None else ascii(name[:96])
+    return f"модуль={ascii(module.name)}, DLL={dll}, таблица={table}, RVA={rva:#x}"
 
 
 def command(*args):
@@ -37,7 +51,7 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def pe_imports(path):
+def read_pe_imports(path):
     """Читает обычные и отложенные импорты из PE32+ AMD64."""
     data = path.read_bytes()
     def read(fmt, offset):
@@ -54,46 +68,106 @@ def pe_imports(path):
         if machine != 0x8664 or read("H", optional)[0] != 0x20B:
             raise ValueError("требуется PE32+ AMD64")
         tables = optional + optional_size
+        if optional_size < 112 or tables + count * 40 > len(data):
+            raise ValueError("повреждён заголовок или таблица секций PE")
         directory_count = read("I", optional + 108)[0]
-        if optional_size < 112 or directory_count > (optional_size - 112) // 8:
+        if directory_count > (optional_size - 112) // 8:
             raise ValueError("неверная таблица каталогов PE")
         image_base = read("Q", optional + 24)[0]
         sections = [read("IIII", tables + i * 40 + 8) for i in range(count)]
 
-        def section_data(rva):
+        def section_data(rva, table):
             for _, virtual, raw_size, raw in sections:
-                if virtual <= rva < virtual + raw_size:
+                if rva > 0 and virtual <= rva < virtual + raw_size and 0 < raw <= len(data) - raw_size:
                     return data[raw + rva - virtual:raw + raw_size]
-            raise ValueError(f"RVA вне файловых секций: {rva:#x}")
+            raise ValueError(f"ошибочный RVA: {import_context(path, table, rva)}")
 
-        imports = set()
-        for index, width, name_index in ((1, 20, 3), (13, 32, 1)):
+        imports = []
+        for index, table, width, name_index in ((1, "обычная", 20, 3), (13, "отложенная", 32, 1)):
             if index >= directory_count:
                 continue
             rva, size = read("II", optional + 112 + index * 8)
             if not rva and not size:
                 continue
-            descriptors = section_data(rva)[:size]
-            for offset in range(0, len(descriptors) - width + 1, width):
+            descriptors = section_data(rva, table)
+            if size < width or size > len(descriptors):
+                raise ValueError(f"некорректный размер таблицы импорта: {import_context(path, table, rva)}")
+            for offset in range(0, size - width + 1, width):
                 desc = struct.unpack_from("<" + "I" * (width // 4), descriptors, offset)
                 if not any(desc):
                     break
                 name_rva = desc[name_index]
                 if index == 13 and not desc[0] & 1:
                     name_rva -= image_base
-                raw_name, nul, _ = section_data(name_rva).partition(b"\x00")
+                raw_name, nul, _ = section_data(name_rva, table).partition(b"\x00")
+                context = import_context(path, table, name_rva, raw_name)
+                if not nul:
+                    raise ValueError(f"отсутствует завершающий NUL: {context}")
+                if any(byte < 0x20 or byte >= 0x7f for byte in raw_name):
+                    raise ValueError(f"недопустимый ASCII: {context}")
                 name = raw_name.decode("ascii").lower()
-                if not nul or not re.fullmatch(r"[a-z0-9_.-]+\.(dll|drv)", name):
-                    raise ValueError("некорректное имя импортируемой DLL")
-                imports.add(name)
+                if not DLL_NAME.fullmatch(name):
+                    raise ValueError(f"некорректное имя импортируемой DLL: {context}")
+                imports.append(ImportEntry(name, table, name_rva))
             else:
-                raise ValueError("таблица импорта без нулевого дескриптора")
-        return sorted(imports)
+                raise ValueError(f"таблица импорта без нулевого дескриптора: {import_context(path, table, rva)}")
+        return imports
     except (struct.error, ValueError) as exc:
-        raise ValueError(f"{path.name}: {exc}") from exc
+        raise ValueError(f"{ascii(path.name)}: {exc}") from exc
 
 
-def collect_imports(exe, prefix_bins, system_dir, runtime_dlls=()):
+def pe_imports(path):
+    return sorted({entry.name for entry in read_pe_imports(path)})
+
+
+def objdump_direct_imports(report):
+    """Извлекает имена DLL из обычной таблицы отчёта GNU objdump -p."""
+    entry = re.search(r"^Entry[ \t]+1[ \t]+([0-9a-f]+)[ \t]+[0-9a-f]+[ \t]+Import Directory\b", report, re.M | re.I)
+    if entry is None:
+        raise ValueError("objdump не показал каталог обычных PE-импортов")
+    names = set()
+    in_table = False
+    for line in report.splitlines():
+        if line.startswith("The Import Tables"):
+            in_table = True
+        elif in_table and line and not line[0].isspace():
+            break
+        elif in_table:
+            match = re.fullmatch(r"[ \t]+DLL Name:[ \t]+(.+)", line)
+            if match:
+                names.add(match[1].lower())
+    if int(entry[1], 16) and not in_table:
+        raise ValueError("objdump не расшифровал обычную таблицу PE-импортов")
+    return names
+
+
+def inspected_imports(module, objdump):
+    if objdump is None:
+        return read_pe_imports(module)
+    # Печать только экранированных имён сохраняет читаемость журнала CI.
+    result = subprocess.run([objdump, "-p", str(module.resolve())], capture_output=True,
+                            env={**os.environ, "LC_ALL": "C"}, check=False)
+    if result.returncode:
+        raise ValueError(f"objdump -p завершился с кодом {result.returncode} "
+                         f"для {ascii(module.name)}: {ascii(result.stderr[:240])}")
+    try:
+        external = objdump_direct_imports(result.stdout.decode("utf-8", errors="backslashreplace"))
+    except ValueError as exc:
+        raise ValueError(f"{ascii(module.name)}: {exc}") from exc
+    display = ", ".join(ascii(name[:96]) for name in sorted(external)) or "<пусто>"
+    print(f"objdump -p: модуль={ascii(module.name)}, обычные импорты: {display}", flush=True)
+    entries = read_pe_imports(module)
+    for entry in entries:
+        print(f"PE: {import_context(module, entry.table, entry.rva, entry.name)}")
+    internal = {entry.name for entry in entries if entry.table == "обычная"}
+    if external != internal:
+        raise ValueError(f"обычные импорты не совпали для {ascii(module.name)}: "
+                         f"только objdump={ascii(sorted(external - internal))}, "
+                         f"только инспектор={ascii(sorted(internal - external))}")
+    return entries
+
+
+def collect_imports(exe, prefix_bins, system_dir, runtime_dlls=(), objdump=None):
     """Возвращает локальные DLL и граф импортов с назначением каждого ребра."""
     available = {}
     for directory in prefix_bins:
@@ -106,20 +180,23 @@ def collect_imports(exe, prefix_bins, system_dir, runtime_dlls=()):
     dlls, graph = {}, []
     for importer, name in runtime_dlls:
         if name not in available:
-            raise ValueError(f"Не найдена динамически загружаемая DLL {importer}: {name}")
+            raise ValueError(f"Не найдена динамически загружаемая DLL: модуль={ascii(importer)}, "
+                             f"DLL={ascii(name)}, таблица=динамическая загрузка, RVA=<не применяется>")
         dlls[name] = available[name]
         pending.append(available[name])
         graph.append(f"{importer} -> {name} [ZIP, динамическая загрузка]")
     while pending:
         module = pending.pop()
-        for name in pe_imports(module):
+        for entry in inspected_imports(module, objdump):
+            name = entry.name
+            context = import_context(module, entry.table, entry.rva, name)
             if name in {"msys-2.0.dll", "cygwin1.dll"}:
-                raise ValueError(f"Обнаружена зависимость от среды сборки: {name}")
+                raise ValueError(f"Обнаружена зависимость от среды сборки: {context}")
             if name.startswith(("api-ms-win-", "ext-ms-win-")):
                 origin = "Windows API set"
             elif name == "winspool.drv" or (name.endswith(".dll") and name[:-4] in SYSTEM_DLLS):
                 if not (system_dir / name).is_file():
-                    raise ValueError(f"Системная DLL отсутствует на runner: {name}")
+                    raise ValueError(f"Неразрешённый импорт, системная DLL отсутствует: {context}")
                 origin = "Windows"
             elif name in available:
                 if name not in dlls:
@@ -127,7 +204,7 @@ def collect_imports(exe, prefix_bins, system_dir, runtime_dlls=()):
                     pending.append(available[name])
                 origin = "ZIP"
             else:
-                raise ValueError(f"Неразрешённый импорт {module.name}: {name}")
+                raise ValueError(f"Неразрешённый импорт: {context}")
             graph.append(f"{module.name} -> {name} [{origin}]")
     return dlls, sorted(graph, key=str.casefold)
 
@@ -273,13 +350,13 @@ def create_zip(stage, destination):
     checksum_file.write_text(f"{sha256(destination.read_bytes())}  {destination.name}\n", encoding="ascii")
 
 
-def package(profile, mingw, pacman, system_dir, inspect_only=False):
+def package(profile, mingw, pacman, system_dir, inspect_only=False, objdump=None):
     root = Path(f"build-tarp-{profile}")
     exe = root / "engine/otesa.exe"
     wild_bin = root / "wild-install/bin"
     sdl_owner = command(pacman, "-Qqo", "/mingw64/bin/SDL2.dll")
     runtime_dlls = (("SDL2.dll", "sdl3.dll"),) if sdl_owner == "mingw-w64-x86_64-sdl2-compat" else ()
-    dlls, graph = collect_imports(exe, (wild_bin, mingw / "bin"), system_dir, runtime_dlls)
+    dlls, graph = collect_imports(exe, (wild_bin, mingw / "bin"), system_dir, runtime_dlls, objdump)
     if not {"sdl2.dll", "libopenal-1.dll"}.issubset(dlls) or not any(p.parent == wild_bin for p in dlls.values()):
         raise ValueError("В импортах ожидаются SDL2, OpenAL и собранная WildMIDI")
     if ("vulkan-1.dll" in dlls) != (profile == "vulkan"):
@@ -312,13 +389,12 @@ def package(profile, mingw, pacman, system_dir, inspect_only=False):
 
 
 if __name__ == "__main__":
-    import os
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=tuple(PROFILES))
     parser.add_argument("--mingw", type=Path, required=True)
     parser.add_argument("--pacman", type=Path, required=True)
     parser.add_argument("--inspect-only", action="store_true")
+    parser.add_argument("--objdump", default="objdump")
     args = parser.parse_args()
     package(args.profile, args.mingw, args.pacman,
-            Path(os.environ["SystemRoot"]) / "System32", args.inspect_only)
+            Path(os.environ["SystemRoot"]) / "System32", args.inspect_only, args.objdump)

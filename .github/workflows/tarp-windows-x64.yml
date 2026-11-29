@@ -51,7 +51,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          python windows/tarp/package.py "$TARP_PROFILE" --inspect-only \
+          python windows/tarp/package.py "$TARP_PROFILE" --inspect-only --objdump objdump \
             --mingw "$(cygpath -w /mingw64)" \
             --pacman "$(cygpath -w /usr/bin/pacman.exe)"
           cat "build-tarp-$TARP_PROFILE/evidence/pe-imports.txt"
