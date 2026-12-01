@@ -414,6 +414,8 @@ SET(TES_RENDERING
     "${SRC_ROOT}/Rendering/RenderWeatherManager.cpp"
     "${SRC_ROOT}/Rendering/Sdl2DSoft3DRenderBackend.cpp"
     "${SRC_ROOT}/Rendering/Sdl2DSoft3DRenderBackend.h"
+    "${SRC_ROOT}/Rendering/SdlStreamingTexture.cpp"
+    "${SRC_ROOT}/Rendering/SdlStreamingTexture.h"
     "${SRC_ROOT}/Rendering/SdlUiRenderer.cpp"
     "${SRC_ROOT}/Rendering/SdlUiRenderer.h"
     "${SRC_ROOT}/Rendering/SoftwareRenderer.cpp"

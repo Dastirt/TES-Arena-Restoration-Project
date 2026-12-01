@@ -94,7 +94,6 @@ Sdl2DSoft3DRenderBackend::Sdl2DSoft3DRenderBackend()
 	this->window = nullptr;
 	this->renderer = nullptr;
 	this->nativeTexture = nullptr;
-	this->gameWorldTexture = nullptr;
 }
 
 Sdl2DSoft3DRenderBackend::~Sdl2DSoft3DRenderBackend()
@@ -102,7 +101,7 @@ Sdl2DSoft3DRenderBackend::~Sdl2DSoft3DRenderBackend()
 	DebugAssert(this->window == nullptr);
 	DebugAssert(this->renderer == nullptr);
 	DebugAssert(this->nativeTexture == nullptr);
-	DebugAssert(this->gameWorldTexture == nullptr);
+	DebugAssert(this->gameWorldTexture.get() == nullptr);
 }
 
 bool Sdl2DSoft3DRenderBackend::initContext(const RenderContextSettings &contextSettings)
@@ -132,11 +131,7 @@ bool Sdl2DSoft3DRenderBackend::initRendering(const RenderInitSettings &initSetti
 	}
 
 	const Int2 internalDims = initSettings.internalDimsFunc(this->window);
-	this->gameWorldTexture = SDL_CreateTexture(this->renderer, RendererUtils::DEFAULT_PIXELFORMAT, SDL_TEXTUREACCESS_STREAMING, internalDims.x, internalDims.y);
-	if (this->gameWorldTexture == nullptr)
-	{
-		DebugLogErrorFormat("Couldn't create game world texture with dimensions %dx%d (%s).", internalDims.x, internalDims.y, SDL_GetError());
-	}
+	this->gameWorldTexture.init(this->renderer, internalDims.x, internalDims.y, false);
 
 	this->renderer2D.init(this->window->window);
 	this->renderer3D.init(initSettings);
@@ -148,13 +143,13 @@ void Sdl2DSoft3DRenderBackend::shutdown()
 {
 	this->renderer2D.shutdown();
 	this->renderer3D.shutdown();
+	this->gameWorldTexture.reset();
 
 	if (this->renderer != nullptr)
 	{
 		// This also destroys the frame buffer textures.
 		SDL_DestroyRenderer(this->renderer);
 
-		this->gameWorldTexture = nullptr;
 		this->nativeTexture = nullptr;
 		this->renderer = nullptr;
 	}
@@ -178,17 +173,8 @@ void Sdl2DSoft3DRenderBackend::resize(int windowWidth, int windowHeight)
 		DebugLogErrorFormat("Couldn't recreate native frame buffer for window resize to %dx%d (%s).", windowWidth, windowHeight, SDL_GetError());
 	}
 
-	if (this->gameWorldTexture != nullptr)
-	{
-		SDL_DestroyTexture(this->gameWorldTexture);
-	}
-
 	const Int2 internalDims = this->internalDimsFunc(this->window);
-	this->gameWorldTexture = SDL_CreateTexture(this->renderer, RendererUtils::DEFAULT_PIXELFORMAT, SDL_TEXTUREACCESS_STREAMING, internalDims.x, internalDims.y);
-	if (this->gameWorldTexture == nullptr)
-	{
-		DebugLogErrorFormat("Couldn't recreate game world texture for internal resize to %dx%d (%s).", internalDims.x, internalDims.y, SDL_GetError());
-	}
+	this->gameWorldTexture.init(this->renderer, internalDims.x, internalDims.y, false);
 
 	this->renderer3D.resize(internalDims.x, internalDims.y);
 }
@@ -212,17 +198,8 @@ void Sdl2DSoft3DRenderBackend::handleRenderTargetsReset(int windowWidth, int win
 		DebugLogErrorFormat("Couldn't recreate native frame buffer for render targets reset to %dx%d (%s).", windowWidth, windowHeight, SDL_GetError());
 	}
 
-	if (this->gameWorldTexture != nullptr)
-	{
-		SDL_DestroyTexture(this->gameWorldTexture);
-	}
-
 	const Int2 internalDims = this->internalDimsFunc(this->window);
-	this->gameWorldTexture = SDL_CreateTexture(this->renderer, RendererUtils::DEFAULT_PIXELFORMAT, SDL_TEXTUREACCESS_STREAMING, internalDims.x, internalDims.y);
-	if (this->gameWorldTexture == nullptr)
-	{
-		DebugLogErrorFormat("Couldn't recreate game world texture for render targets reset to %dx%d (%s).", internalDims.x, internalDims.y, SDL_GetError());
-	}
+	this->gameWorldTexture.init(this->renderer, internalDims.x, internalDims.y, false);
 
 	this->renderer3D.resize(internalDims.x, internalDims.y);
 }
@@ -441,26 +418,16 @@ void Sdl2DSoft3DRenderBackend::submitFrame(const RenderDrawCommandList &renderCo
 	// Render the game world (no UI).
 	if (renderCommandList.entryCount > 0)
 	{
-		uint32_t *outputBuffer;
-		int gameWorldPitch;
-		int status = SDL_LockTexture(this->gameWorldTexture, nullptr, reinterpret_cast<void**>(&outputBuffer), &gameWorldPitch);
-		if (status != 0)
+		uint32_t *outputBuffer = this->gameWorldTexture.lock();
+		if (outputBuffer != nullptr)
 		{
-			DebugLogErrorFormat("Couldn't lock game world texture for scene rendering (%s).", SDL_GetError());
-			return;
+			this->renderer3D.submitFrame(renderCommandList, camera, frameSettings, outputBuffer);
+			this->gameWorldTexture.unlock();
+
+			const Int2 viewDims = this->window->getSceneViewDimensions();
+			const SDL_Rect gameWorldDrawRect { 0, 0, viewDims.x, viewDims.y };
+			SDL_RenderCopy(this->renderer, this->gameWorldTexture.get(), nullptr, &gameWorldDrawRect);
 		}
-
-		this->renderer3D.submitFrame(renderCommandList, camera, frameSettings, outputBuffer);
-		SDL_UnlockTexture(this->gameWorldTexture);
-
-		const Int2 viewDims = this->window->getSceneViewDimensions();
-
-		SDL_Rect gameWorldDrawRect;
-		gameWorldDrawRect.x = 0;
-		gameWorldDrawRect.y = 0;
-		gameWorldDrawRect.w = viewDims.x;
-		gameWorldDrawRect.h = viewDims.y;
-		SDL_RenderCopy(this->renderer, this->gameWorldTexture, nullptr, &gameWorldDrawRect);
 	}
 
 	for (int entryIndex = 0; entryIndex < uiCommandList.entryCount; entryIndex++)

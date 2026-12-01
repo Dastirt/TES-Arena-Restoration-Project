@@ -11,7 +11,7 @@ private:
 	RenderInternalDimensionsFunc internalDimsFunc;
 	SDL_Renderer *renderer;
 	SDL_Texture *nativeTexture; // Window frame buffer equal to window dimensions.
-	SDL_Texture *gameWorldTexture; // Internal rendering frame buffer, variable dimensions.
+	SdlStreamingTexture gameWorldTexture; // Internal rendering frame buffer, variable dimensions.
 	SdlUiRenderer renderer2D;
 	SoftwareRenderer renderer3D;
 public:

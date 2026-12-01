@@ -574,7 +574,7 @@ UiTextureID ProvinceMapUiView::allocStaffDungeonIconTexture(ProvinceDefinitionID
 		return -1;
 	}
 
-	const Palette &palette = textureManager.getPaletteHandle(paletteID);
+	Palette palette = textureManager.getPaletteHandle(paletteID);
 	const TextureAsset textureAsset = ProvinceMapUiView::getStaffDungeonIconTextureAsset(provinceDefID);
 	const TextureBuilderID textureBuilderID = textureManager.getTextureBuilderID(textureAsset);
 	if (textureBuilderID < 0)
@@ -591,41 +591,19 @@ UiTextureID ProvinceMapUiView::allocStaffDungeonIconTexture(ProvinceDefinitionID
 		return -1;
 	}
 
+	if (highlightType != ProvinceMapUiHighlightType::None)
+	{
+		// SDL texture locks are write-only. Apply the highlight before uploading the complete image.
+		const uint8_t highlightColorIndex = (highlightType == ProvinceMapUiHighlightType::PlayerLocation) ?
+			ProvinceMapUiView::YellowPaletteIndex : ProvinceMapUiView::RedPaletteIndex;
+		palette[ProvinceMapUiView::BackgroundPaletteIndex] = palette[highlightColorIndex];
+	}
+
 	if (!renderer.populateUiTexture(textureID, textureBuilder.bytes, &palette))
 	{
 		DebugLogErrorFormat("Couldn't populate staff dungeon texture for \"%s\".", textureAsset.filename.c_str());
 	}
 
-	if (highlightType == ProvinceMapUiHighlightType::None)
-	{
-		return textureID;
-	}
-
-	// Modify icon background texels based on the highlight type.
-	const uint8_t *srcTexels = textureBuilder.getTexels8().begin();
-	LockedTexture lockedTexture = renderer.lockUiTexture(textureID);
-	if (!lockedTexture.isValid())
-	{
-		DebugLogError("Couldn't lock staff dungeon icon texels for highlight modification.");
-		return textureID;
-	}
-
-	Span2D<uint32_t> dstTexels = lockedTexture.getTexels32();
-	uint32_t *dstTexelsPtr = dstTexels.begin();
-	const uint8_t highlightColorIndex = (highlightType == ProvinceMapUiHighlightType::PlayerLocation) ? ProvinceMapUiView::YellowPaletteIndex : ProvinceMapUiView::RedPaletteIndex;
-	const uint32_t highlightColor = palette[highlightColorIndex].toRGBA();
-
-	const int texelCount = textureBuilder.width * textureBuilder.height;
-	for (int i = 0; i < texelCount; i++)
-	{
-		const uint8_t srcTexel = srcTexels[i];
-		if (srcTexel == ProvinceMapUiView::BackgroundPaletteIndex)
-		{
-			dstTexelsPtr[i] = highlightColor;
-		}
-	}
-
-	renderer.unlockUiTexture(textureID);
 	return textureID;
 }
 

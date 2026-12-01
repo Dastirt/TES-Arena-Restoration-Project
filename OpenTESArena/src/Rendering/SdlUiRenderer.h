@@ -1,6 +1,10 @@
 #pragma once
 
+#include <memory>
 #include <optional>
+
+#include "RenderTextureUtils.h"
+#include "SdlStreamingTexture.h"
 
 #include "components/utilities/KeyValuePool.h"
 #include "components/utilities/Span.h"
@@ -9,9 +13,9 @@ struct Rect;
 struct RenderElement2D;
 struct RendererProfilerData2D;
 struct SDL_Renderer;
-struct SDL_Texture;
+struct SDL_Window;
 
-using SdlUiTexturePool = KeyValuePool<UiTextureID, SDL_Texture*>;
+using SdlUiTexturePool = KeyValuePool<UiTextureID, std::unique_ptr<SdlStreamingTexture>>;
 
 class SdlUiRenderer
 {
